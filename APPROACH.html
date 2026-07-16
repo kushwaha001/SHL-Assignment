@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Approach - Conversational SHL Assessment Recommender</title>
+<style>
+  @page { size: A4; margin: 17mm 18mm; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    color: #232323; font-size: 10.5px; line-height: 1.55; -webkit-font-smoothing: antialiased;
+  }
+  header { border-bottom: 2px solid #3fae2a; padding-bottom: 8px; margin-bottom: 12px; }
+  h1 { font-size: 18px; margin: 0 0 2px; color: #141414; letter-spacing: .2px; }
+  .subtitle { font-size: 10.3px; color: #3fae2a; font-weight: 700; letter-spacing: .4px; text-transform: uppercase; }
+  .lede { margin: 8px 0 0; color: #333; }
+  h2 {
+    font-size: 11.5px; color: #2c6e1f; margin: 15px 0 5px; padding-bottom: 3px;
+    border-bottom: 1px solid #e2e8dd; letter-spacing: .2px; page-break-after: avoid;
+  }
+  p { margin: 5px 0; text-align: justify; }
+  ul { margin: 5px 0; padding-left: 17px; }
+  li { margin: 4px 0; text-align: justify; page-break-inside: avoid; }
+  b { color: #141414; }
+  code { background: #f2f5f0; padding: 0 3px; border-radius: 3px; font-size: 9.3px; color: #245; }
+  .lead-in { color: #141414; font-weight: 700; }
+  table { border-collapse: collapse; width: 100%; margin: 7px 0 3px; font-size: 10px; page-break-inside: avoid; }
+  tr { page-break-inside: avoid; }
+  caption { text-align: left; font-weight: 700; color: #2c6e1f; padding-bottom: 4px; font-size: 10.3px; }
+  th, td { border: 1px solid #dbe2d5; padding: 4px 8px; text-align: left; vertical-align: top; }
+  th { background: #eef3ea; color: #234; font-weight: 700; }
+  tr:nth-child(even) td { background: #fafbf9; }
+  .note { margin-top: 10px; padding: 8px 10px; background: #f6f8f4; border-left: 3px solid #3fae2a; font-size: 9.8px; color: #3a3a3a; page-break-inside: avoid; }
+  .foot { margin-top: 12px; padding-top: 7px; border-top: 1px solid #e2e8dd; font-size: 9.5px; color: #555; page-break-inside: avoid; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Conversational SHL Assessment Recommender</h1>
+  <div class="subtitle">Approach Document</div>
+  <p class="lede">A stateless FastAPI microservice (<code>GET /health</code>, <code>POST /chat</code>) that guides a
+  recruiter from an underspecified hiring intent to a grounded shortlist of SHL assessments through multi-turn dialogue.
+  The system follows a <b>Retrieval-Augmented Generation (RAG)</b> architecture driven by a single-call agentic
+  controller. Every turn executes a three-stage pipeline: <b>hybrid retrieval</b>, one language-model call for
+  <b>intent routing and selection</b>, and <b>deterministic grounding</b>. This document names the design decisions,
+  the paradigms behind them, and the evidence for each.</p>
+</header>
+
+<h2>1. Design choices and patterns</h2>
+<ul>
+  <li><span class="lead-in">Corpus reconstruction (archival scraping).</span> The live SHL catalog now 301-redirects to
+  a marketing page with no product data, and the 10 traces alone cover only about 40 items, which is insufficient for
+  the holdout. Observing that the traces' fields (test type, duration, languages) matched the legacy catalog layout, I
+  reconstructed the corpus from the <b>Internet Archive</b>: CDX-API enumeration of every archived product URL followed
+  by snapshot parsing of the 2021-2025 captures, yielding <b>556 products with 98% description coverage</b>.</li>
+
+  <li><span class="lead-in">Grounding by reference (constrained selection).</span> "Items from catalog only" is a
+  hard-fail invariant, and language models fabricate URLs. I therefore never let the model emit a URL: retrieval passes
+  a <i>numbered</i> candidate set, the model returns indices, and a resolver maps indices to canonical catalog records.
+  Hallucinated URLs are eliminated by construction rather than by hope.</li>
+
+  <li><span class="lead-in">Stateless state reconstruction.</span> The service holds no session store. Conversation
+  state for refine and compare is recovered from the transcript by parsing catalog URLs out of the previous assistant
+  turn, so the response payload doubles as the serialized state and refine mutates the shortlist instead of rebuilding
+  it.</li>
+
+  <li><span class="lead-in">Single-call agentic controller.</span> An initial two-stage planner-plus-generator design
+  doubled latency and token cost with no measurable recall gain once retrieval supplied a wide candidate pool, so I
+  collapsed routing and generation into one controller call.</li>
+
+  <li><span class="lead-in">Schema-first contract.</span> The non-negotiable response schema is enforced with Pydantic
+  models at the boundary, making a malformed payload structurally impossible.</li>
+</ul>
+
+<h2>2. Retrieval setup</h2>
+<p>Query analysis of the traces revealed a bimodal distribution: <b>lexical / exact</b> queries (product and skill
+names such as "Docker", "SQL", "OPQ32r") and <b>semantic / paraphrastic</b> queries (intent descriptions such as
+"safety-critical frontline reliability", which maps to the Dependability and Safety Instrument). A single retriever
+sacrifices one mode, so I use <b>hybrid retrieval</b>: a sparse lexical retriever (<b>BM25 / Okapi</b>) combined with a
+dense <b>bi-encoder</b> retriever (Sentence-Transformers, <code>all-MiniLM-L6-v2</code>), fused by <b>Reciprocal Rank
+Fusion (RRF)</b>, which is rank-based and needs no score normalization and stays robust when one retriever is noisy.
+The dense index is computed offline and served in-memory, decoupling retrieval from LLM rate limits. Treating
+<b>candidate-pool coverage as the true recall ceiling</b>, I then added a lightweight <b>domain knowledge graph</b>
+that models instrument-to-report relations (for example OPQ32r linked to its Leadership and Universal Competency
+reports) and performs <b>candidate-set expansion</b>, because similarity retrieval surfaced the parent instrument yet
+dropped the dependent reports.</p>
+
+<h2>3. Prompt design</h2>
+<p>The controller uses <b>zero-shot instruction prompting</b> with a strict output contract. In place of JSON mode or
+function-calling, which proved inconsistent across the free model pool and which the highest-quota model rejected
+outright, I adopted a <b>line-delimited template</b> (<code>ACTION / END / PICKS / REPLY</code>), a form of lightweight
+<b>constrained generation</b> that every flash-class model follows deterministically. The <b>system prompt encodes a
+policy over five dialogue acts</b> (clarify, recommend, refine, compare, refuse). Selection is expressed as candidate
+indices, consistent with grounding by reference, and every error-prone surface (URLs, test-type codes, the rendered
+comparison table) is templated in code so the prompt stays small and the failure surface narrow. A <b>domain heuristic
+("default battery")</b> injects a cognitive instrument (Verify G+) and a personality instrument (OPQ32r) into
+role-based shortlists, mirroring the pattern the traces follow consistently.</p>
+
+<h2>4. Evaluation method</h2>
+<p>I practiced <b>evaluation-driven development</b> against an offline harness that mirrors the three scoring axes:</p>
+<ul>
+  <li><b>Recall@10:</b> deterministic replay of each persona against <code>/chat</code>, comparing the final shortlist
+  to the labelled answer.</li>
+  <li><b>Groundedness:</b> a catalog-membership assertion on every returned URL, with comparisons constrained to catalog
+  facts, so a fabricated recommendation fails the test loudly.</li>
+  <li><b>Behavior probes:</b> binary policy assertions (no recommendation on a vague first turn; refuses
+  off-topic, legal, and prompt-injection inputs; refine mutates the shortlist; schema always valid).</li>
+</ul>
+<p>I also built a deterministic <b>gold-in-pool coverage metric</b>, a model-independent <b>ceiling analysis</b> that
+separates <i>retrieval</i> failures (the target never reached the candidate pool) from <i>selection</i> failures (it
+was present and the model did not choose it). That separation drove most of the later decisions.</p>
+
+<table>
+  <caption>Headline results (clean Gemini run, 10 public traces)</caption>
+  <tr><th>Metric</th><th>Result</th></tr>
+  <tr><td>Mean Recall@10</td><td><b>0.71</b> &nbsp;(progression 0.19 &rarr; 0.55 &rarr; 0.71)</td></tr>
+  <tr><td>Behavior-probe pass rate</td><td><b>7 / 7</b></td></tr>
+  <tr><td>Hard evals (schema, catalog-only, 8-turn cap)</td><td>hold under edge cases (empty input, injection, unicode)</td></tr>
+  <tr><td>Gold-in-pool coverage (retrieval ceiling)</td><td>0.74 &rarr; <b>0.79</b> after knowledge-graph expansion</td></tr>
+</table>
+
+<h2>5. What did not work</h2>
+<ul>
+  <li><span class="lead-in">Free-tier LLM quota.</span> The Gemini key was capped at 20 requests per day per model, and
+  the only high-quota model refused structured output. I abstracted the provider behind an <b>adapter interface</b> and
+  built a <b>multi-provider failover</b>: rotation across the free Gemini models, then a second free provider (Groq),
+  ordered Gemini-first for quality and Groq-next for scale, under a wall-clock budget that behaves like a circuit
+  breaker so failover never breaches the 30-second per-call cap. The final policy is <b>graceful degradation</b>: the
+  service never hard-fails.</li>
+
+  <li><span class="lead-in">Few-shot exemplars backfired.</span> Trace exemplars added to teach the battery pattern
+  biased the weaker fallback model toward always recommending, breaking the vague-first-turn probe. Rather than fight
+  the model, I removed them and replaced the behavior with a <b>deterministic policy gate</b> (a rule-based pre-filter)
+  that forces a clarification on a bare role, making the outcome independent of the serving model.</li>
+
+  <li><span class="lead-in">Widening the candidate pool.</span> Coverage was flat from the top-35 to the top-75
+  candidates and improved only at top-100, a poor trade against a much larger, slower prompt. Knowledge-graph expansion
+  reached the same items far more cheaply.</li>
+</ul>
+
+<h2>6. How I measured improvement</h2>
+<p>Every change was gated on the harness; Recall@10 progressed <b>0.19 &rarr; 0.55 &rarr; 0.71</b> across three
+interventions:</p>
+<ul>
+  <li><b>Descriptions (0.19 &rarr; 0.55):</b> the largest lever. With descriptions present, Verify G+ moved from rank 10
+  to rank 0 on cognitive-ability queries; previously the description-less "Verify report" variants had out-ranked the
+  real adaptive test on name alone.</li>
+  <li><b>Default battery (0.55 &rarr; 0.71):</b> guaranteeing OPQ32r and Verify G+ in the pool and prompting their
+  inclusion for role hires.</li>
+  <li><b>Knowledge-graph expansion:</b> the coverage metric showed roughly a quarter of gold items never reached the
+  pool; linking instruments to their report families lifted coverage 0.74 &rarr; 0.79 and resolved the recurring
+  OPQ-report misses.</li>
+</ul>
+
+<div class="note"><b>Caveat on the number.</b> The replay harness cannot answer the agent's clarifying questions the way
+the live grader does, so it understates clarify-first behavior; and Groq's tokens-per-minute limit injects fallback
+noise into rapid local runs. The reliable figure is the clean Gemini run above: Recall@10 of 0.71 with all behavior
+probes passing.</div>
+
+<div class="foot"><b>Stack and tooling.</b> FastAPI with Pydantic (schema-first contract enforcement);
+Sentence-Transformers, rank-bm25, and NumPy for retrieval (a brute-force NumPy dot product outperforms an index such as
+FAISS at this corpus size and removes a dependency); Google Gemini 2.5-flash as the primary model with Groq
+Llama-3.3-70b as the failover; deployed on Hugging Face Spaces (Docker) with the catalog and embedding index baked into
+the image for fast cold starts.</div>
+
+</body>
+</html>
